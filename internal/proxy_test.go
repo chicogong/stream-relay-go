@@ -475,3 +475,99 @@ func TestProxy_SSE_ChunkCollectionGated(t *testing.T) {
 		t.Errorf("detailed off: usage = %+v, want in=3 out=7", *off.Usage)
 	}
 }
+
+type failingFlushWriter struct {
+	header http.Header
+	writes int
+	failAt int
+}
+
+func (w *failingFlushWriter) Header() http.Header {
+	if w.header == nil {
+		w.header = make(http.Header)
+	}
+	return w.header
+}
+
+func (w *failingFlushWriter) WriteHeader(int) {}
+func (w *failingFlushWriter) Flush()          {}
+
+func (w *failingFlushWriter) Write(p []byte) (int, error) {
+	w.writes++
+	if w.writes >= w.failAt {
+		return 0, io.ErrClosedPipe
+	}
+	return len(p), nil
+}
+
+// TestProxy_CopyFilteredHeaders verifies RFC 9110 hop-by-hop stripping,
+// Connection-nominated header stripping, custom AuthHeader stripping, and slice isolation.
+func TestProxy_CopyFilteredHeaders(t *testing.T) {
+	route := RouteConfig{
+		Name:       "tts",
+		Path:       "/v1/tts",
+		Upstream:   "http://up",
+		AuthHeader: "X-Api-Key",
+		Kind:       "raw",
+	}
+	proxy := newTestProxy([]RouteConfig{route})
+
+	r := httptest.NewRequest(http.MethodPost, "/v1/tts", strings.NewReader("b"))
+	r.Header.Set("Connection", "keep-alive, X-Custom-Hop")
+	r.Header.Set("Keep-Alive", "timeout=5")
+	r.Header.Set("Transfer-Encoding", "chunked")
+	r.Header.Set("X-Custom-Hop", "drop-me")
+	r.Header.Set("X-Api-Key", "client-forged-key")
+	r.Header.Set("X-Safe", "keep-me")
+
+	upReq, err := proxy.buildUpstreamRequest(r, &route, []byte("b"))
+	if err != nil {
+		t.Fatalf("buildUpstreamRequest: %v", err)
+	}
+	for _, stripped := range []string{"Connection", "Keep-Alive", "Transfer-Encoding", "X-Custom-Hop", "X-Api-Key"} {
+		if got := upReq.Header.Get(stripped); got != "" {
+			t.Errorf("%s = %q, want stripped", stripped, got)
+		}
+	}
+	if got := upReq.Header.Get("X-Safe"); got != "keep-me" {
+		t.Errorf("X-Safe = %q, want keep-me", got)
+	}
+	// Mutating upstream header slice must not mutate original request header.
+	upReq.Header["X-Safe"][0] = "mutated"
+	if got := r.Header.Get("X-Safe"); got != "keep-me" {
+		t.Errorf("source header mutated to %q; want isolated copy", got)
+	}
+}
+
+// TestProxy_ForwardClientWriteErrorAborts verifies both SSE and raw forwarding
+// stop promptly when the downstream client write fails.
+func TestProxy_ForwardClientWriteErrorAborts(t *testing.T) {
+	route := RouteConfig{Name: "chat", Path: "/v1/chat", Upstream: "http://up", Kind: "sse"}
+	proxy := newTestProxy([]RouteConfig{route})
+
+	sseCtx := &RequestContext{Route: &route, StartTime: time.Now()}
+	sseW := &failingFlushWriter{failAt: 2}
+	err := proxy.forwardSSE(sseW, strings.NewReader("data: one\ndata: two\ndata: three\n"), sseCtx)
+	if err == nil {
+		t.Fatal("forwardSSE: expected write error")
+	}
+	if sseCtx.ErrorType != "client_write_error" {
+		t.Errorf("forwardSSE ErrorType = %q, want client_write_error", sseCtx.ErrorType)
+	}
+	if sseCtx.ChunksCount != 1 {
+		t.Errorf("forwardSSE ChunksCount = %d, want 1", sseCtx.ChunksCount)
+	}
+
+	rawCtx := &RequestContext{Route: &route, StartTime: time.Now()}
+	rawW := &failingFlushWriter{failAt: 1}
+	err = proxy.forwardRaw(rawW, strings.NewReader("audio-chunk"), rawCtx)
+	if err == nil {
+		t.Fatal("forwardRaw: expected write error")
+	}
+	if rawCtx.ErrorType != "client_write_error" {
+		t.Errorf("forwardRaw ErrorType = %q, want client_write_error", rawCtx.ErrorType)
+	}
+	if rawCtx.ChunksCount != 0 {
+		t.Errorf("forwardRaw ChunksCount = %d, want 0", rawCtx.ChunksCount)
+	}
+}

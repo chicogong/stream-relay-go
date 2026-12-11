@@ -26,7 +26,50 @@ const (
 	maxUpstreamRetries = 2
 	// retryBaseDelay 重试退避基准（第 n 次重试等待 n*base）
 	retryBaseDelay = 100 * time.Millisecond
+	// saveLogTimeout 日志持久化写入超时，避免存储抖动导致 goroutine 堆积
+	saveLogTimeout = 5 * time.Second
 )
+
+// hopByHopHeaders RFC 9110 §7.6.1 逐跳头，转发请求/响应时必须剔除
+var hopByHopHeaders = map[string]struct{}{
+	"Connection":          {},
+	"Proxy-Connection":    {},
+	"Keep-Alive":          {},
+	"Proxy-Authenticate":  {},
+	"Proxy-Authorization": {},
+	"Te":                  {},
+	"Trailer":             {},
+	"Transfer-Encoding":   {},
+	"Upgrade":             {},
+}
+
+// copyFilteredHeaders 深拷贝非逐跳 HTTP 头，并剔除 Connection 声明的自定义逐跳头及额外跳过列表
+func copyFilteredHeaders(dst, src http.Header, extraSkip ...string) {
+	skip := make(map[string]struct{}, len(hopByHopHeaders)+len(extraSkip)+2)
+	for k := range hopByHopHeaders {
+		skip[k] = struct{}{}
+	}
+	for _, k := range extraSkip {
+		if k != "" {
+			skip[http.CanonicalHeaderKey(k)] = struct{}{}
+		}
+	}
+	for _, connVal := range src.Values("Connection") {
+		for _, field := range strings.Split(connVal, ",") {
+			if f := strings.TrimSpace(field); f != "" {
+				skip[http.CanonicalHeaderKey(f)] = struct{}{}
+			}
+		}
+	}
+	for k, vv := range src {
+		if _, ignored := skip[http.CanonicalHeaderKey(k)]; ignored {
+			continue
+		}
+		cp := make([]string, len(vv))
+		copy(cp, vv)
+		dst[k] = cp
+	}
+}
 
 // Proxy 核心转发器 - 只做一件事：转发流并收集元数据
 type Proxy struct {
@@ -104,10 +147,8 @@ func (p *Proxy) Handle(w http.ResponseWriter, r *http.Request, tenantID string) 
 
 	ctx.StatusCode = upstreamResp.StatusCode
 
-	// 6. 复制响应头
-	for k, v := range upstreamResp.Header {
-		w.Header()[k] = v
-	}
+	// 6. 复制响应头（过滤逐跳头并深拷贝切片）
+	copyFilteredHeaders(w.Header(), upstreamResp.Header)
 	w.Header().Set("X-Request-ID", ctx.RequestID)
 	w.WriteHeader(upstreamResp.StatusCode)
 
@@ -192,8 +233,19 @@ func (p *Proxy) forwardSSE(w http.ResponseWriter, body io.Reader, ctx *RequestCo
 			chunks = append(chunks, line)
 		}
 
-		// 写入并立刻 flush
-		fmt.Fprintf(w, "%s\n", line)
+		// 写入并立刻 flush；客户端断开或写入失败时及时中止上游流读取
+		if _, err := fmt.Fprintf(w, "%s\n", line); err != nil {
+			if collectAll {
+				ctx.ResponseChunks = chunks
+			}
+			if usageFound {
+				finalizeUsage(&usage)
+				ctx.Usage = &usage
+			}
+			ctx.ErrorType = "client_write_error"
+			ctx.ErrorMessage = err.Error()
+			return err
+		}
 		flusher.Flush()
 
 		ctx.BytesOut += int64(len(line) + 1)
@@ -237,9 +289,12 @@ func (p *Proxy) forwardRaw(w http.ResponseWriter, body io.Reader, ctx *RequestCo
 				firstChunk = false
 			}
 
-			// 写入并 flush
-			//nolint:errcheck // streaming write errors are handled by connection close
-			w.Write(buf[:n])
+			// 写入并 flush；客户端断开或写入失败时及时中止上游流读取
+			if _, writeErr := w.Write(buf[:n]); writeErr != nil {
+				ctx.ErrorType = "client_write_error"
+				ctx.ErrorMessage = writeErr.Error()
+				return writeErr
+			}
 			flusher.Flush()
 
 			ctx.BytesOut += int64(n)
@@ -275,12 +330,8 @@ func (p *Proxy) buildUpstreamRequest(r *http.Request, route *RouteConfig, body [
 		return nil, err
 	}
 
-	// 复制 headers（除了 Authorization）
-	for k, v := range r.Header {
-		if k != "Authorization" {
-			req.Header[k] = v
-		}
-	}
+	// 复制 headers（过滤逐跳头、Authorization 及上游认证头并深拷贝切片）
+	copyFilteredHeaders(req.Header, r.Header, "Authorization", route.AuthHeader)
 
 	// 注入上游认证
 	if route.AuthHeader != "" && route.AuthEnv != "" {
@@ -301,10 +352,12 @@ func (p *Proxy) buildUpstreamRequest(r *http.Request, route *RouteConfig, body [
 func (p *Proxy) saveLog(ctx *RequestContext, requestBody string) {
 	log := ctx.ToStreamLog(requestBody)
 
-	// 同步写入存储（简单可靠），并记录写入延迟
+	// 同步写入存储（带超时保护），并记录写入延迟
 	if p.storage != nil {
 		start := time.Now()
-		err := p.storage.SaveLog(context.Background(), log)
+		saveCtx, cancel := context.WithTimeout(context.Background(), saveLogTimeout)
+		err := p.storage.SaveLog(saveCtx, log)
+		cancel()
 		p.metrics.RecordStorageWrite(time.Since(start))
 		if err != nil {
 			p.metrics.RecordStorageError()
