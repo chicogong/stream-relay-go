@@ -320,3 +320,22 @@ func TestServer_RateLimit_KeyedByAPIKey(t *testing.T) {
 		t.Errorf("second request code = %d, want 429 (X-Tenant-ID must not bypass limit)", c)
 	}
 }
+
+// TestServer_Authenticate_RejectsEmptyConfiguredKey ensures an unset env var
+// expanded to "" in auth.api_keys can never authenticate "Bearer ".
+func TestServer_Authenticate_RejectsEmptyConfiguredKey(t *testing.T) {
+	route := RouteConfig{Name: "chat", Path: "/v1/chat", Upstream: "http://up", Kind: "sse"}
+	srv := newTestServer(t, route, AuthConfig{APIKeys: []string{"", "sk-real"}}, RateLimitConfig{})
+
+	for _, hdr := range []string{"Bearer ", ""} {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/x", nil)
+		if hdr != "" {
+			req.Header.Set("Authorization", hdr)
+		}
+		c.Request = req
+		if tenant, ok := srv.authenticate(c); ok || tenant != "" {
+			t.Errorf("header %q authenticated (tenant=%q), want rejected", hdr, tenant)
+		}
+	}
+}

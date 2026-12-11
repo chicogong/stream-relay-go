@@ -117,9 +117,15 @@ func (s *Server) authenticate(c *gin.Context) (string, bool) {
 		return "", false
 	}
 
-	// Bearer token
+	// Bearer token（兼容裸 token，但拒绝空 token 或空配置项导致鉴权绕过）
 	token := strings.TrimPrefix(auth, "Bearer ")
+	if token == "" {
+		return "", false
+	}
 	for _, key := range s.config.Auth.APIKeys {
+		if key == "" {
+			continue
+		}
 		// 常量时间比较，避免计时侧信道
 		if subtleConstantTimeEq(token, key) {
 			return tenantFromKey(key), true

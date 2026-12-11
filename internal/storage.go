@@ -2,11 +2,15 @@ package internal
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"time"
 
 	"github.com/ClickHouse/clickhouse-go/v2"
 	"github.com/redis/go-redis/v9"
 )
+
+const storageInitTimeout = 5 * time.Second
 
 // Storage 存储层 - Redis + ClickHouse
 type Storage struct {
@@ -21,17 +25,22 @@ func NewStorage(config *StorageConfig) (*Storage, error) {
 		config: config,
 	}
 
-	// 初始化 Redis（可选，失败不影响核心功能）
-	s.redis = redis.NewClient(&redis.Options{
-		Addr:     config.Redis.Addr,
-		Password: config.Redis.Password,
-		DB:       config.Redis.DB,
-	})
+	// 初始化 Redis（可选，未配置地址则跳过；失败不影响核心功能且关闭客户端避免连接池泄漏）
+	if config.Redis.Addr != "" {
+		s.redis = redis.NewClient(&redis.Options{
+			Addr:     config.Redis.Addr,
+			Password: config.Redis.Password,
+			DB:       config.Redis.DB,
+		})
 
-	// 测试连接（失败只警告）
-	if err := s.redis.Ping(context.Background()).Err(); err != nil {
-		fmt.Printf("WARNING: Redis connection failed: %v\n", err)
-		s.redis = nil
+		pingCtx, cancel := context.WithTimeout(context.Background(), storageInitTimeout)
+		err := s.redis.Ping(pingCtx).Err()
+		cancel()
+		if err != nil {
+			fmt.Printf("WARNING: Redis connection failed: %v\n", err)
+			_ = s.redis.Close()
+			s.redis = nil
+		}
 	}
 
 	// 初始化 ClickHouse（可选，失败不影响核心功能）
@@ -57,7 +66,10 @@ func (s *Storage) initClickHouse() {
 		return
 	}
 
-	if err := conn.Ping(context.Background()); err != nil {
+	pingCtx, cancelPing := context.WithTimeout(context.Background(), storageInitTimeout)
+	err = conn.Ping(pingCtx)
+	cancelPing()
+	if err != nil {
 		fmt.Printf("WARNING: ClickHouse ping failed: %v\n", err)
 		_ = conn.Close()
 		return
@@ -65,7 +77,10 @@ func (s *Storage) initClickHouse() {
 
 	s.clickhouse = conn
 
-	if err := s.ensureTables(context.Background()); err != nil {
+	tableCtx, cancelTable := context.WithTimeout(context.Background(), storageInitTimeout)
+	err = s.ensureTables(tableCtx)
+	cancelTable()
+	if err != nil {
 		fmt.Printf("WARNING: ClickHouse ensureTables failed: %v\n", err)
 		_ = conn.Close()
 		s.clickhouse = nil
@@ -200,20 +215,21 @@ func (s *Storage) Ping(ctx context.Context) error {
 	return nil
 }
 
-// Close 关闭连接
+// Close 关闭连接（确保两个后端都会尝试关闭）
 func (s *Storage) Close() error {
 	if s == nil {
 		return nil
 	}
+	var errs []error
 	if s.redis != nil {
 		if err := s.redis.Close(); err != nil {
-			return err
+			errs = append(errs, err)
 		}
 	}
 	if s.clickhouse != nil {
 		if err := s.clickhouse.Close(); err != nil {
-			return err
+			errs = append(errs, err)
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }

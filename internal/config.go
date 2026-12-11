@@ -158,14 +158,33 @@ func (c *Config) Validate() error {
 	return nil
 }
 
-// GetRouteByPath 根据路径匹配路由
+// GetRouteByPath 根据路径按段边界最长前缀匹配路由
 func (c *Config) GetRouteByPath(path string) *RouteConfig {
-	for _, route := range c.Routes {
-		if strings.HasPrefix(path, route.Path) {
-			return &route
+	var best *RouteConfig
+	bestLen := -1
+	for i := range c.Routes {
+		prefix := c.Routes[i].Path
+		if matchRoutePrefix(path, prefix) && len(prefix) > bestLen {
+			best = &c.Routes[i]
+			bestLen = len(prefix)
 		}
 	}
-	return nil
+	return best
+}
+
+// matchRoutePrefix 判断 path 是否按路径段边界匹配 prefix（避免 /v1/chat 误匹配 /v1/chat-evil）
+func matchRoutePrefix(path, prefix string) bool {
+	if prefix == "/" {
+		return strings.HasPrefix(path, "/")
+	}
+	trimmed := strings.TrimRight(prefix, "/")
+	if trimmed == "" {
+		return strings.HasPrefix(path, "/")
+	}
+	if path == trimmed {
+		return true
+	}
+	return strings.HasPrefix(path, trimmed+"/")
 }
 
 // GetAuthValue 获取认证值（从环境变量）

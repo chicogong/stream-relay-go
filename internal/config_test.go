@@ -307,3 +307,25 @@ func TestRouteConfig_GetAuthValue(t *testing.T) {
 		t.Errorf("expected empty string for nonexistent var, got '%s'", value3)
 	}
 }
+
+func TestConfig_GetRouteByPath_SegmentBoundaryAndLongestMatch(t *testing.T) {
+	cfg := &Config{
+		Routes: []RouteConfig{
+			{Name: "v1-generic", Path: "/v1", Upstream: "https://generic.example.com", Kind: "sse"},
+			{Name: "chat", Path: "/v1/chat", Upstream: "https://chat.example.com", Kind: "sse"},
+		},
+	}
+
+	if r := cfg.GetRouteByPath("/v1/chat/completions"); r == nil || r.Name != "chat" {
+		t.Errorf("expected longest match 'chat', got %v", r)
+	}
+	if r := cfg.GetRouteByPath("/v1/chat"); r == nil || r.Name != "chat" {
+		t.Errorf("expected exact match 'chat', got %v", r)
+	}
+	if r := cfg.GetRouteByPath("/v1/chat-evil"); r == nil || r.Name != "v1-generic" {
+		t.Errorf("expected /v1/chat-evil not to match /v1/chat, got %v", r)
+	}
+	if r := cfg.GetRouteByPath("/v10/other"); r != nil {
+		t.Errorf("expected /v10/other not to match /v1, got %s", r.Name)
+	}
+}
